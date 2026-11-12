@@ -229,6 +229,14 @@ classdef GUIHandling
             end
             try
                 Program.GUIHandling.invoke_gui_callback(callback, src, event);
+                if app.TabGroup.SelectedTab == app.ImageProcessingTab && ...
+                        isappdata(app.CELL_ID, 'processing_slice_needs_redraw')
+                    if Program.GUIHandling.processing_tab_rendered(app) && ...
+                            strcmp(app.VolumeDropDown.Value, 'Colormap')
+                        Program.Routines.Processing.render_live_slice();
+                    end
+                    rmappdata(app.CELL_ID, 'processing_slice_needs_redraw');
+                end
             catch ME
                 % A failed initialization must not expose the previous source's canvas.
                 previous = [];
@@ -3248,6 +3256,49 @@ classdef GUIHandling
                     app, targets{n, 1}, targets{n, 2});
             end
             Program.GUIHandling.install_main_slice_preview(app);
+            Program.GUIHandling.install_image_depth_shortcuts(app);
+        end
+
+        function install_image_depth_shortcuts(app)
+            window = app.CELL_ID;
+            key = 'image_depth_shortcuts_installed';
+            if isappdata(window, key), return; end
+            % Figure keys only fire reliably when the canvas has focus. Route
+            % depth through the window once, while keeping the other figure keys.
+            figure_keys = window.KeyPressFcn;
+            window_keys = window.WindowKeyPressFcn;
+            window.KeyPressFcn = @(src, event) ...
+                Program.GUIHandling.forward_image_figure_key(figure_keys, src, event);
+            window.WindowKeyPressFcn = @(src, event) ...
+                Program.GUIHandling.handle_image_window_key(app, window_keys, src, event);
+            setappdata(window, key, true);
+        end
+
+        function forward_image_figure_key(callback, src, event)
+            if ~any(strcmp(event.Key, {'leftarrow', 'rightarrow'}))
+                Program.GUIHandling.invoke_gui_callback(callback, src, event);
+            end
+        end
+
+        function handle_image_window_key(app, callback, src, event)
+            if any(strcmp(event.Key, {'leftarrow', 'rightarrow'})) && ...
+                    isempty(event.Modifier) && ~app.is_opening_file && ...
+                    Program.Helpers.main_shortcut_allowed(app)
+                slider = app.ZSlider;
+                if app.TabGroup.SelectedTab == app.ImageProcessingTab
+                    slider = app.proc_zSlider;
+                end
+                if strcmp(slider.Enable, 'on') && strcmp(slider.Visible, 'on')
+                    step = 2*strcmp(event.Key, 'rightarrow') - 1;
+                    z = round(slider.Value) + step;
+                    if z >= slider.Limits(1) && z <= slider.Limits(2)
+                        Program.GUIHandling.invoke_gui_callback( ...
+                            slider.ValueChangedFcn, slider, struct('Value', z));
+                    end
+                end
+                return
+            end
+            Program.GUIHandling.invoke_gui_callback(callback, src, event);
         end
 
         function install_main_slice_preview(app)
@@ -3340,12 +3391,23 @@ classdef GUIHandling
             cleanup = onCleanup(@() setappdata(app.CELL_ID, guard_key, false));
 
             Program.GUIHandling.invoke_gui_callback(legacy_callback, src, event);
-            slice_only = isequal(component, app.ZSlider);
-            if slice_only && ~isempty(app.image_data)
-                app.ZSlider.Value = Program.Helpers.gui_z_to_data_index( ...
+            if isequal(component, app.ZSlider)
+                if isempty(app.image_data) || app.is_opening_file, return; end
+                z = Program.Helpers.gui_z_to_data_index( ...
                     event.Value, size(app.image_data, 3), false);
+                app.ZSlider.Value = z;
+                if isprop(app, 'ZSliderS') && ~isempty(app.ZSliderS) && isvalid(app.ZSliderS)
+                    app.ZSliderS.Value = z;
+                end
+                Program.Routines.ID.get_slice(app.ZSlider, app.image_view, app.XY);
+                if Program.GUIHandling.processing_tab_rendered(app) && ...
+                        strcmp(app.VolumeDropDown.Value, 'Colormap')
+                    Program.GUIHandling.sync_processing_zcontrols(app, z);
+                    setappdata(app.CELL_ID, 'processing_slice_needs_redraw', true);
+                end
+                return
             end
-            Program.GUIHandling.sync_processing_after_main_change(app, slice_only);
+            Program.GUIHandling.sync_processing_after_main_change(app);
         end
 
         function invoke_gui_callback(callback_handle, src, event)
@@ -3366,8 +3428,7 @@ classdef GUIHandling
             feval(callback_handle, src, event);
         end
 
-        function sync_processing_after_main_change(app, slice_only)
-            if nargin < 2, slice_only = false; end
+        function sync_processing_after_main_change(app)
             if nargin < 1 || isempty(app)
                 app = Program.app;
             end
@@ -3388,12 +3449,7 @@ classdef GUIHandling
                 Program.Routines.Processing.render();
             end
 
-            % Slice navigation preserves the projection and display settings.
-            if slice_only
-                Program.Routines.ID.get_slice(app.ZSlider, app.image_view, app.XY);
-            else
-                Program.Routines.ID.render();
-            end
+            Program.Routines.ID.render();
         end
 
         function gui_lock(app, action, group, event)
@@ -4407,9 +4463,8 @@ classdef GUIHandling
             end
 
             Program.GUIHandling.sync_processing_zcontrols(app, z_value);
-            if ~isempty(app.image_data)
+            if ~isempty(app.image_data) && strcmp(app.VolumeDropDown.Value, 'Colormap')
                 current_z = min(max(round(z_value), 1), size(app.image_data, 3));
-                Program.Helpers.configure_main_zslider(app, size(app.image_data, 3), current_z);
                 app.ZSlider.Value = current_z;
                 if isprop(app, 'ZSliderS') && isvalid(app.ZSliderS)
                     app.ZSliderS.Value = current_z;
@@ -4427,7 +4482,7 @@ classdef GUIHandling
                 if isappdata(app.CELL_ID, 'proc_live_z_value')
                     rmappdata(app.CELL_ID, 'proc_live_z_value');
                 end
-                Program.Routines.Processing.render();
+                Program.Routines.Processing.render_live_slice();
             end
         end
 

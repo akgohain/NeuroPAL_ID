@@ -165,8 +165,8 @@ function open(path, source_kind)
     % Initialize processing controls lazily for this image, not the previous source.
     app.flags = struct();
     app.ImageProcessingTab.Tag = 'raw';
-    if isappdata(app.CELL_ID, 'proc_runtime_dirty')
-        rmappdata(app.CELL_ID, 'proc_runtime_dirty');
+    for key = {'proc_runtime_dirty', 'processing_slice_needs_redraw'}
+        if isappdata(app.CELL_ID, key{1}), rmappdata(app.CELL_ID, key{1}); end
     end
 
     % Z-score the image.
