@@ -2279,6 +2279,12 @@ classdef GUIHandling
                     'Generated predictions for %d of %d neurons.\n' ...
                     'Neurons without a prediction: %d'], ...
                     round(assigned), round(stats.neurons), round(unassigned));
+                if isfield(stats, 'null_predictions') && stats.null_predictions > 0
+                    message = sprintf('%s\nCenters predicted as background: %d', message, stats.null_predictions);
+                end
+                if isfield(stats, 'failed_predictions') && stats.failed_predictions > 0
+                    message = sprintf('%s\nCenters without usable context: %d', message, stats.failed_predictions);
+                end
                 if isfield(stats, 'max_distance_um') && isfinite(stats.max_distance_um)
                     message = sprintf('%s\nLargest assignment offset: %.2f um', ...
                         message, stats.max_distance_um);

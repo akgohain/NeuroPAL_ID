@@ -38,6 +38,12 @@ if isempty(positions_yxz)
 end
 
 [repo_dir, checkpoint_path] = Methods.ModelSetup.transformer(options.RepoDir, options.CheckpointPath);
+% MATLAB v7 staging cannot serialize a variable of 2 GiB or more.
+volume_info = whos('volume_yxzc');
+if volume_info.bytes >= 2^31
+    error('Wrapper:TransformerVolumeTooLarge', ...
+        'The GAT input exceeds the MATLAB staging limit. Crop to a smaller volume and retry.');
+end
 script_path = fullfile(repo_dir, 'run_app_volume_inference.py');
 context=Runtime.Resolver.require('anshita_gat',struct('python',char(options.PythonExecutable),'source',repo_dir,'checkpoint',checkpoint_path),options.CancelFcn);
 python_executable=context.python;
@@ -87,6 +93,10 @@ end
     'CancelFcn', options.CancelFcn, 'TimeoutSeconds', options.TimeoutSeconds, 'WorkingDirectory', repo_dir);
 local_emit_progress_lines(options.ProgressFcn, output);
 if status ~= 0
+    input_error = regexp(output, 'GAT input or model error: ([^\r\n]+)', 'tokens', 'once');
+    if ~isempty(input_error)
+        error('Wrapper:TransformerInput', '%s', input_error{1});
+    end
     friendly_message = local_transformer_failure_message(output, checkpoint_path);
     if ~isempty(friendly_message)
         error('Wrapper:TransformerUnavailable', '%s', friendly_message);

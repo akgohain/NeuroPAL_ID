@@ -17,11 +17,13 @@ classdef TransformerAutoId
                 options.Device (1,1) string = ""
                 options.DatasetID (1,1) string = "000981"
                 options.CheckpointPath (1,1) string = ""
+                options.RepoDir (1,1) string = ""
             end
 
             script_name = 'run_app_volume_inference.py';
             if strlength(options.NWBPath) > 0, script_name = 'run_inference.py'; end
-            [~, checkpoint_path] = Methods.ModelSetup.transformer("", options.CheckpointPath, script_name);
+            [repo_dir, checkpoint_path] = Methods.ModelSetup.transformer( ...
+                options.RepoDir, options.CheckpointPath, script_name);
             job = Program.HeavyJob.acquire('Transformer auto-ID');
             job_cleanup = onCleanup(@() delete(job));
             input_context = Program.Helpers.main_job_context(app, true, false);
@@ -46,12 +48,14 @@ classdef TransformerAutoId
                     'Device', options.Device, ...
                     'DatasetID', options.DatasetID, ...
                     'CheckpointPath', checkpoint_path, ...
+                    'RepoDir', repo_dir, ...
                     'ProgressFcn', @(message) Methods.TransformerAutoId.updateProgress(progress, message));
             else
                 Methods.TransformerAutoId.updateProgress(progress, ...
                     'Staging current image and neuron centers for transformer auto-ID...');
-                [volume_rgbw, labels] = Methods.TransformerAutoId.appTransformerVolume(app);
+                use_matched_pipeline = isfile(fullfile(repo_dir, 'neuropal_gat_volume.json'));
                 positions_yxz = Methods.TransformerAutoId.appNeuronPositions(app);
+                [volume_rgbw, labels] = Methods.TransformerAutoId.appTransformerVolume(app, use_matched_pipeline);
                 predictions = Wrapper.runTransformerAutoIDFromVolume(volume_rgbw, positions_yxz, app.image_um_scale', ...
                     'Labels', labels, ...
                     'JobToken', job.Token, ...
@@ -67,6 +71,7 @@ classdef TransformerAutoId
                     'Device', options.Device, ...
                     'DatasetID', options.DatasetID, ...
                     'CheckpointPath', checkpoint_path, ...
+                    'RepoDir', repo_dir, ...
                     'ProgressFcn', @(message) Methods.TransformerAutoId.updateProgress(progress, message));
             end
 
@@ -144,7 +149,7 @@ classdef TransformerAutoId
                     end
                     neuron = app.image_neurons.neurons(round(idx));
                     predicted_class = char(string(predictions.predicted_class(r)));
-                    if strcmpi(predicted_class, 'FAILED'), continue; end
+                    if any(strcmpi(predicted_class, {'FAILED', 'NULL'})), continue; end
                     if isempty(strtrim(predicted_class)) || strcmpi(predicted_class, 'nan')
                         predicted_class = 'Artifact';
                     end
@@ -154,34 +159,34 @@ classdef TransformerAutoId
                     else
                         names = {predicted_class};
                     end
-                    if isempty(names)
-                        names = {predicted_class};
-                    end
-                    if ~strcmp(char(names{1}), predicted_class)
-                        names = [{predicted_class}, names(:)'];
+                    probs = double(predictions.confidence(r));
+                    if ismember('top5_probs', predictions.Properties.VariableNames)
+                        parsed = str2double(Methods.TransformerAutoId.parseTopList(predictions.top5_probs(r)));
+                        if ~isempty(parsed), probs = parsed; end
                     end
                     names = names(:)';
+                    probs = double(probs(:)');
+                    if numel(probs) < numel(names)
+                        probs(end+1:numel(names)) = 0;
+                    end
+                    probs = probs(1:numel(names));
+                    probs(~isfinite(probs)) = 0;
+
+                    % NULL is a model output for a likely false-positive center.
+                    % Keep the center and any anatomical candidates with their scores.
+                    is_identity = ~strcmpi(names, 'NULL');
+                    names = names(is_identity);
+                    probs = probs(is_identity);
+                    if isempty(names) || ~strcmp(char(names{1}), predicted_class)
+                        names = [{predicted_class}, names];
+                        probs = [double(predictions.confidence(r)), probs];
+                    end
                     if numel(names) < top_k
                         names(end+1:top_k) = {'Artifact'};
-                    elseif numel(names) > top_k
-                        names = names(1:top_k);
-                    end
-                    neuron.probabilistic_ids = names(:)';
-                    if ismember('top5_probs', predictions.Properties.VariableNames)
-                        probs = str2double(Methods.TransformerAutoId.parseTopList(predictions.top5_probs(r)));
-                    else
-                        probs = double(predictions.confidence(r));
-                    end
-                    probs = double(probs(:)');
-                    probs(~isfinite(probs)) = 0;
-                    if isempty(probs)
-                        probs = double(predictions.confidence(r));
-                    end
-                    if numel(probs) < top_k
                         probs(end+1:top_k) = 0;
-                    elseif numel(probs) > top_k
-                        probs = probs(1:top_k);
                     end
+                    neuron.probabilistic_ids = names(1:top_k);
+                    probs = probs(1:top_k);
                     neuron.probabilistic_probs = probs;
                     matched_neuron_indices(end + 1, 1) = round(idx); %#ok<AGROW>
                     matched_confidences(end + 1, 1) = double(predictions.confidence(r)); %#ok<AGROW>
@@ -197,6 +202,7 @@ classdef TransformerAutoId
                 match_stats.assigned_neurons = numel(unique(matched_neuron_indices));
                 match_stats.unassigned_neurons = n - match_stats.assigned_neurons;
                 match_stats.failed_predictions = sum(strcmpi(string(predictions.predicted_class), 'FAILED'));
+                match_stats.null_predictions = sum(strcmpi(string(predictions.predicted_class), 'NULL'));
                 Methods.TransformerAutoId.storeMatchStats(app, match_stats);
             catch ME
                 Methods.TransformerAutoId.restoreModelIDs(app.image_neurons, snapshot);
@@ -325,19 +331,55 @@ classdef TransformerAutoId
             values = values(~cellfun('isempty', values));
         end
 
-        function [volume_rgbw, labels] = appTransformerVolume(app)
+        function [volume_rgbw, labels] = appTransformerVolume(app, use_matched_pipeline)
+            if nargin < 2, use_matched_pipeline = false; end
             if isempty(app.image_data)
                 error('Methods:TransformerAutoId:NoVolume', ...
                     'No image volume is loaded.');
             end
-            channel_indices = Methods.TransformerAutoId.appRGBWChannels(app);
-            volume_rgbw = app.image_data(:, :, :, channel_indices);
-            if numel(channel_indices) < 4
+            if use_matched_pipeline
+                channel_indices = Methods.TransformerAutoId.mappedRGBWChannels(app);
+            else
+                channel_indices = Methods.TransformerAutoId.appRGBWChannels(app);
+            end
+            if use_matched_pipeline && isfield(app.image_prefs, 'is_matched') && app.image_prefs.is_matched
+                % The legacy histogram command changed the displayed pixels and
+                % saved a preference. Read the original channels from the image file.
+                source = matfile(app.image_file);
+                if ~isequal(size(source, 'data'), size(app.image_data))
+                    error('Methods:TransformerAutoId:RawVolume', ...
+                        'Reopen the original image before running GAT on a legacy histogram-matched display.');
+                end
+                volume_rgbw = zeros([size(app.image_data, 1:3), numel(channel_indices)], 'like', app.image_data);
+                for c = 1:numel(channel_indices)
+                    volume_rgbw(:, :, :, c) = source.data(:, :, :, channel_indices(c));
+                end
+            else
+                volume_rgbw = app.image_data(:, :, :, channel_indices);
+            end
+            if numel(channel_indices) < 4 && ~use_matched_pipeline
                 pad_size = size(volume_rgbw);
                 pad_size(4) = 4 - numel(channel_indices);
                 volume_rgbw = cat(4, volume_rgbw, zeros(pad_size, 'like', volume_rgbw));
             end
             labels = Methods.TransformerAutoId.appNeuronLabels(app);
+        end
+
+        function channel_indices = mappedRGBWChannels(app)
+            n_channels = size(app.image_data, 4);
+            rgbw = [];
+            if isstruct(app.image_prefs) && isfield(app.image_prefs, 'RGBW')
+                rgbw = double(app.image_prefs.RGBW(:)');
+            end
+            valid = isfinite(rgbw) & rgbw >= 1 & rgbw <= n_channels & rgbw == round(rgbw);
+            if numel(rgbw) < 3 || ~all(valid(1:3)) || numel(unique(rgbw(1:3))) ~= 3
+                error('Methods:TransformerAutoId:RGBMapping', ...
+                    'GAT needs distinct red, green, and blue source channels. Check the image channel mapping before running Auto-ID.');
+            end
+            channel_indices = rgbw(1:3);
+            if numel(rgbw) >= 4 && valid(4) && ~ismember(rgbw(4), channel_indices)
+                channel_indices(4) = rgbw(4);
+            end
         end
 
         function channel_indices = appRGBWChannels(app)
